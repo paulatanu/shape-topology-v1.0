@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shapefile Topology QC Tool</title>
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --success: #10b981;
+    }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      margin: 0;
+      padding: 2rem;
+      display: flex;
+      justify-content: center;
+    }
+    .container {
+      max-width: 760px;
+      width: 100%;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 2rem;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+    }
+    h1 { margin-top: 0; font-size: 1.5rem; }
+    p.subtitle { color: var(--muted); font-size: 0.95rem; margin-bottom: 1.5rem; }
+    
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      margin-bottom: 1.25rem;
+    }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.35rem; }
+    input[type="number"], input[type="file"] {
+      width: 100%;
+      box-sizing: border-box;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 0.65rem;
+      border-radius: 6px;
+      font-size: 0.95rem;
+    }
+    .upload-box {
+      border: 2px dashed var(--border);
+      border-radius: 8px;
+      padding: 1.5rem;
+      text-align: center;
+      margin-bottom: 1.25rem;
+      background: rgba(15, 23, 42, 0.5);
+    }
+    button {
+      width: 100%;
+      padding: 0.85rem;
+      font-size: 1rem;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      background: var(--accent);
+      color: white;
+      transition: background 0.2s;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    
+    #downloadBtn {
+      background: var(--success);
+      margin-top: 1rem;
+      display: none;
+    }
+    #console {
+      margin-top: 1.5rem;
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.85rem;
+      color: #cbd5e1;
+      height: 240px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>GIS Topology QC Validator</h1>
+    <p class="subtitle">
+      Runs 100% in your browser via WebAssembly. Upload a zipped Shapefile (<code>.zip</code>) to detect <strong>Must Not Have Gaps</strong> and <strong>Must Not Overlap</strong> errors.
+    </p>
+
+    <div class="grid">
+      <div>
+        <label for="snapTol">Snap / Cluster Tolerance (meters)</label>
+        <input type="number" id="snapTol" value="0.05" step="0.01" min="0.001" />
+      </div>
+      <div>
+        <label for="minArea">Minimum Error Area (m²)</label>
+        <input type="number" id="minArea" value="1.0" step="0.1" min="0.01" />
+      </div>
+    </div>
+
+    <div class="upload-box">
+      <label for="zipFile" style="font-size: 1rem; color: var(--text); margin-bottom: 0.5rem;">
+        Select Zipped Shapefile (.zip containing .shp, .shx, .dbf, .prj)
+      </label>
+      <input type="file" id="zipFile" accept=".zip" />
+    </div>
+
+    <button id="runBtn" disabled>Initializing Python GIS Engine...</button>
+    <button id="downloadBtn">Download topology_errors.zip</button>
+
+    <div id="console">Loading Pyodide & Shapely environment... Please wait a few seconds.</div>
+  </div>
+
+  <script>
+    let pyodide = null;
+    let outputZipBlob = null;
+
+    const consoleEl = document.getElementById("console");
+    const runBtn = document.getElementById("runBtn");
+    const downloadBtn = document.getElementById("downloadBtn");
+    const fileInput = document.getElementById("zipFile");
+
+    function log(msg) {
+      consoleEl.textContent += "\n" + msg;
+      consoleEl.scrollTop = consoleEl.scrollHeight;
+    }
+
+    async function initPyodide() {
+      try {
+        pyodide = await loadPyodide();
+        log("Pyodide core loaded. Installing micropip, shapely, pyproj, numpy, pyshp...");
+        await pyodide.loadPackage(["micropip", "shapely", "pyproj", "numpy"]);
+        await pyodide.runPythonAsync(`
+          import micropip
+          await micropip.install("pyshp")
+        `);
+        log("GIS Environment Ready! Upload a .zip file and click 'Run Topology QC'.");
+        runBtn.textContent = "Run Topology QC";
+        runBtn.disabled = false;
+      } catch (err) {
+        log("Error initializing environment: " + err);
+      }
+    }
+
+    initPyodide();
+
+    const pythonScript = `
+import os
+import glob
+import shutil
+import zipfile
+import numpy as np
+import shapefile
+import pyproj
+import shapely
+from shapely.geometry import shape, mapping, Polygon, MultiPolygon
+from shapely.ops import unary_union, transform
+from shapely.validation import make_valid
+from shapely.strtree import STRtree
+
+def run_topology_qc(zip_path, snap_tolerance, min_error_area):
+    work_dir = "/tmp/topo_qc"
+    if os.path.exists(work_dir):
+        shutil.rmtree(work_dir)
+    os.makedirs(work_dir, exist_ok=True)
+
+    extract_dir = os.path.join(work_dir, "extracted")
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        zf.extractall(extract_dir)
+
+    shp_files = glob.glob(os.path.join(extract_dir, "**", "*.shp"), recursive=True)
+    if not shp_files:
+        raise FileNotFoundError("No .shp file found inside the uploaded ZIP archive.")
+
+    input_shp = shp_files[0]
+    base_path = os.path.splitext(input_shp)[0]
+    prj_path = base_path + ".prj"
+    print(f"Loaded: {os.path.basename(input_shp)}")
+
+    # Read CRS if .prj exists
+    original_crs = None
+    original_wkt = None
+    if os.path.exists(prj_path):
+        with open(prj_path, "r") as f:
+            original_wkt = f.read()
+        try:
+            original_crs = pyproj.CRS.from_wkt(original_wkt)
+        except Exception as e:
+            print(f"Warning: Could not parse .prj CRS ({e}). Assuming planar meters.")
+
+    # Read Shapefile geometries & attributes
+    sf = shapefile.Reader(input_shp)
+    fields = [f[0] for f in sf.fields[1:]]  # skip DeletionFlag
+
+    # Resolve ID column
+    id_col_idx = None
+    id_col_name = None
+    if "FULL_CODE" in fields:
+        id_col_name = "FULL_CODE"
+        id_col_idx = fields.index("FULL_CODE")
+    elif "ORGI_UNIQUE_ID" in fields:
+        idx = fields.index("ORGI_UNIQUE_ID")
+        id_col_idx = idx + 1 if idx + 1 < len(fields) else idx
+        id_col_name = fields[id_col_idx]
+    else:
+        for i, c in enumerate(fields):
+            if any(term in c.upper() for term in ["CODE", "UNIQUE", "PARCEL", "ID"]):
+                id_col_idx = i
+                id_col_name = c
+                break
+
+    if id_col_name:
+        print(f"Using '{id_col_name}' for feature identification.")
+    else:
+        print("Warning: No ID column found. Using row indices.")
+
+    geoms = []
+    feature_codes = []
+    for idx, sr in enumerate(sf.iterShapeRecords()):
+        geom = shape(sr.shape.__geo_interface__)
+        if geom.geom_type in ["Polygon", "MultiPolygon"] and not geom.is_empty:
+            geoms.append(geom)
+            code = str(sr.record[id_col_idx]) if id_col_idx is not None else str(idx)
+            feature_codes.append(code)
+
+    if not geoms:
+        raise ValueError("No valid Polygon or MultiPolygon features found.")
+
+    # Reproject to metric UTM CRS if geographic
+    to_metric = None
+    to_orig = None
+    if original_crs and original_crs.is_geographic:
+        centroid = unary_union(geoms).centroid
+        utm_zone = int((centroid.x + 180) / 6) + 1
+        hemisphere = "north" if centroid.y >= 0 else "south"
+        epsg_code = 32600 + utm_zone if hemisphere == "north" else 32700 + utm_zone
+        metric_crs = pyproj.CRS.from_epsg(epsg_code)
+        print(f"Reprojecting geographic layer to metric UTM CRS: EPSG:{epsg_code}")
+        to_metric = pyproj.Transformer.from_crs(original_crs, metric_crs, always_xy=True).transform
+        to_orig = pyproj.Transformer.from_crs(metric_crs, original_crs, always_xy=True).transform
+        geoms = [transform(to_metric, g) for g in geoms]
+
+    # Clean & Snap geometries
+    cleaned_geoms = []
+    for g in geoms:
+        g_valid = make_valid(g)
+        g_snapped = shapely.set_precision(g_valid, grid_size=snap_tolerance)
+        cleaned_geoms.append(g_snapped)
+
+    def is_visible_polygon(geom, min_area):
+        if geom.is_empty or geom.area < min_area:
+            return False
+        perimeter = geom.length
+        if perimeter == 0:
+            return False
+        polsby_popper = (4 * np.pi * geom.area) / (perimeter ** 2)
+        return polsby_popper >= 0.0005
+
+    error_records = []
+
+    # Rule 1: Must Not Have Gaps
+    print("Evaluating Topology Rule: [Must Not Have Gaps]...")
+    buffered_union = unary_union([g.buffer(snap_tolerance) for g in cleaned_geoms]).buffer(-snap_tolerance)
+
+    holes = []
+    if isinstance(buffered_union, Polygon):
+        holes.extend([Polygon(ring) for ring in buffered_union.interiors])
+    elif isinstance(buffered_union, MultiPolygon):
+        for poly in buffered_union.geoms:
+            holes.extend([Polygon(ring) for ring in poly.interiors])
+
+    gap_count = 0
+    for idx, hole in enumerate(holes):
+        if is_visible_polygon(hole, min_error_area):
+            gap_count += 1
+            error_records.append({
+                "rule": "Must Not Have Gaps",
+                "feat_a_cod": f"GAP_{gap_count:04d}",
+                "feat_b_cod": "N/A",
+                "geometry": hole
+            })
+    print(f"-> Detected {gap_count} visible gap errors.")
+
+    # Rule 2: Must Not Overlap
+    print("Evaluating Topology Rule: [Must Not Overlap]...")
+    tree = STRtree(cleaned_geoms)
+    left_idx, right_idx = tree.query(cleaned_geoms, predicate="overlaps")
+    mask = left_idx < right_idx
+    left_idx = left_idx[mask]
+    right_idx = right_idx[mask]
+
+    overlap_count = 0
+    for i in range(len(left_idx)):
+        idx_a = int(left_idx[i])
+        idx_b = int(right_idx[i])
+        inter = shapely.intersection(cleaned_geoms[idx_a], cleaned_geoms[idx_b])
+
+        poly_inter = None
+        if isinstance(inter, (Polygon, MultiPolygon)):
+            poly_inter = inter
+        elif hasattr(inter, "geoms"):
+            parts = [g for g in inter.geoms if isinstance(g, (Polygon, MultiPolygon))]
+            poly_inter = unary_union(parts) if parts else None
+
+        if poly_inter and is_visible_polygon(poly_inter, min_error_area):
+            overlap_count += 1
+            error_records.append({
+                "rule": "Must Not Overlap",
+                "feat_a_cod": feature_codes[idx_a],
+                "feat_b_cod": feature_codes[idx_b],
+                "geometry": poly_inter
+            })
+    print(f"-> Detected {overlap_count} visible overlap errors.")
+
+    if not error_records:
+        print("\\nDataset topology is clean! 0 errors detected above tolerance.")
+        return None
+
+    # Explode MultiPolygons and write output Shapefile
+    out_shp_dir = os.path.join(work_dir, "topology_errors")
+    os.makedirs(out_shp_dir, exist_ok=True)
+    out_shp_base = os.path.join(out_shp_dir, "Arc_Topology_Errors")
+
+    w = shapefile.Writer(out_shp_base, shapeType=shapefile.POLYGON)
+    w.field("err_id", "C", size=15)
+    w.field("rule", "C", size=25)
+    w.field("feat_a_cod", "C", size=40)
+    w.field("feat_b_cod", "C", size=40)
+    w.field("area_sqm", "N", size=14, decimal=3)
+    w.field("perim_m", "N", size=14, decimal=3)
+
+    err_counter = 0
+    for rec in error_records:
+        geom = rec["geometry"]
+        polys = list(geom.geoms) if isinstance(geom, MultiPolygon) else [geom]
+        for p in polys:
+            if p.is_empty:
+                continue
+            err_counter += 1
+            area_val = round(p.area, 3)
+            perim_val = round(p.length, 3)
+
+            # Reproject back to original CRS if needed
+            out_poly = transform(to_orig, p) if to_orig else p
+            w.shape(mapping(out_poly))
+            w.record(
+                f"ERR_{err_counter:05d}",
+                rec["rule"],
+                rec["feat_a_cod"][:40],
+                rec["feat_b_cod"][:40],
+                area_val,
+                perim_val
+            )
+    w.close()
+
+    # Copy original .prj file so ArcMap/QGIS recognizes CRS
+    if original_wkt:
+        with open(out_shp_base + ".prj", "w") as prj_out:
+            prj_out.write(original_wkt)
+
+    out_zip_path = os.path.join(work_dir, "topology_errors.zip")
+    shutil.make_archive(os.path.join(work_dir, "topology_errors"), 'zip', out_shp_dir)
+    print(f"\\nSuccess! Generated {err_counter} topological error features.")
+    return out_zip_path
+`;
+
+    runBtn.addEventListener("click", async () => {
+      const file = fileInput.files[0];
+      if (!file) {
+        alert("Please select a .zip file containing your Shapefile first.");
+        return;
+      }
+
+      runBtn.disabled = true;
+      downloadBtn.style.display = "none";
+      consoleEl.textContent = "Starting Topology QC...";
+
+      try {
+        const snapTol = parseFloat(document.getElementById("snapTol").value) || 0.05;
+        const minArea = parseFloat(document.getElementById("minArea").value) || 1.0;
+
+        // Read uploaded zip into Pyodide virtual filesystem
+        const arrayBuffer = await file.arrayBuffer();
+        const uint8Array = new Uint8Array(arrayBuffer);
+        pyodide.FS.writeFile("/tmp/input.zip", uint8Array);
+
+        // Redirect Python stdout to our web console
+        pyodide.setStdout({ batched: (msg) => log(msg) });
+
+        await pyodide.runPythonAsync(pythonScript);
+        const resultPath = await pyodide.runPythonAsync(
+          `run_topology_qc("/tmp/input.zip", ${snapTol}, ${minArea})`
+        );
+
+        if (resultPath) {
+          const zipBytes = pyodide.FS.readFile(resultPath);
+          outputZipBlob = new Blob([zipBytes], { type: "application/zip" });
+          downloadBtn.style.display = "block";
+        }
+      } catch (err) {
+        log("\nERROR: " + err.message);
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+
+    downloadBtn.addEventListener("click", () => {
+      if (!outputZipBlob) return;
+      const url = URL.createObjectURL(outputZipBlob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "topology_errors.zip";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  </script>
+</body>
+</html>
